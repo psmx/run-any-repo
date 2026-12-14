@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 460" role="img" aria-labelledby="title desc">
+  <title id="title">Run Any Repo: real repository preview</title>
+  <desc id="desc">Express 4.18.2 was fetched from GitHub. The preview detected Node.js and node index.js. No code was run.</desc>
+  <rect width="1000" height="460" rx="32" fill="#0c1827"/>
+  <rect x="37" y="33" width="926" height="394" rx="22" fill="#14263a" stroke="#35495e"/>
+  <g font-family="system-ui,sans-serif">
+    <text x="72" y="103" font-size="43" font-weight="700" fill="#f4f9ff">Run Any Repo</text>
+    <text x="74" y="143" font-size="21" fill="#b4c5d7">Preview a GitHub repo before running it in an offline container.</text>
+    <rect x="756" y="62" width="174" height="42" rx="21" fill="#0c413d"/>
+    <text x="843" y="89" text-anchor="middle" font-size="16" font-weight="700" fill="#a2f5db">REAL PREVIEW</text>
+  </g>
+  <rect x="72" y="173" width="856" height="187" rx="14" fill="#091421" stroke="#35495e"/>
+  <g font-family="ui-monospace,monospace" font-size="20">
+    <text x="98" y="213" fill="#a2f5db">github.com/expressjs/express @ 4.18.2</text>
+    <text x="98" y="255" fill="#f4f9ff">Runtime:  Node.js</text>
+    <text x="98" y="288" fill="#f4f9ff">Command:  node index.js</text>
+    <text x="98" y="321" fill="#f4f9ff">Network:  off</text>
+  </g>
+  <text x="74" y="397" font-family="system-ui,sans-serif" font-size="18" fill="#b4c5d7">Plan only. No project code was executed.</text>
+</svg>

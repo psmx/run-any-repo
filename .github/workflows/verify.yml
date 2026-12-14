@@ -1,0 +1,44 @@
+name: Verify
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      podman:
+        description: "Run real rootless Podman smoke tests on the included fixtures"
+        type: boolean
+        default: false
+permissions:
+  contents: read
+jobs:
+  tests:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - run: cargo +stable test --locked
+      - run: cargo +stable fmt --all -- --check
+  rootless-podman:
+    if: github.event_name == 'push' || inputs.podman
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - name: Check real rootless engine and warm images
+        run: |
+          export XDG_RUNTIME_DIR="/run/user/$(id -u)"
+          podman info
+          podman pull docker.io/library/python:3.12-slim
+          podman pull docker.io/library/node:22-bookworm-slim
+          podman pull docker.io/library/debian:bookworm-slim
+          podman pull docker.io/library/rust:1-bookworm
+      - name: Run smoke tests
+        env:
+          RAR_TEST_PODMAN: "1"
+        run: |
+          export XDG_RUNTIME_DIR="/run/user/$(id -u)"
+          cargo +stable test --locked --test podman_smoke -- --ignored

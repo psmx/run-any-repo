@@ -1,0 +1,18 @@
+[package]
+name = "run-any-repo"
+version = "1.0.0"
+edition = "2021"
+rust-version = "1.85"
+description = "Plan and run supported repository snapshots in local rootless Podman"
+
+[dependencies]
+serde_json = "1"
+tempfile = "3"
+tar = "0.4"
+flate2 = "1"
+libc = "0.2"
+ctrlc = "3"
+
+[profile.release]
+strip = true
+lto = "thin"
