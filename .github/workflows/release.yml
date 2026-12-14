@@ -1,0 +1,85 @@
+name: Build and publish download
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/release.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: run-any-repo-v1-release
+  cancel-in-progress: false
+jobs:
+  release:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 12
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - name: Build static Linux x86-64 executable
+        env:
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: rust-lld
+        run: |
+          set -eu
+          rustup target add --toolchain stable x86_64-unknown-linux-musl
+          cargo +stable build --locked --release --target x86_64-unknown-linux-musl
+      - name: Package and verify quick download
+        run: |
+          set -eu
+          folder=Run-Any-Repo
+          asset=Run-Any-Repo-v1.0.0-linux-x86_64.zip
+          mkdir -p "dist/$folder"
+          install -m 755 target/x86_64-unknown-linux-musl/release/run-any-repo "dist/$folder/run-any-repo"
+          cp README.md "dist/$folder/README.md"
+          cp -R examples "dist/$folder/examples"
+          cp -R docs "dist/$folder/docs"
+          cat > "dist/$folder/START-HERE.txt" <<'EOF'
+          Run Any Repo v1.0.0 for Linux x86-64 and x86-64 WSL2
+          
+          Open a terminal in this folder. If required: chmod +x run-any-repo
+          Check: ./run-any-repo --version
+          Preview (no Podman needed): ./run-any-repo examples/python --plan
+          Run (requires rootless Podman): ./run-any-repo examples/python --pull
+          Desktop dialog (requires Zenity and a display): ./run-any-repo --gui
+
+          Downloads from public GitHub require curl. See README.md for scope.
+          EOF
+          cd dist
+          zip -qr "$asset" "$folder"
+          unzip -tq "$asset"
+          sha256sum "$asset" > "$asset.sha256"
+          mkdir verified
+          unzip -q "$asset" -d verified
+          test "$(verified/Run-Any-Repo/run-any-repo --version)" = 'run-any-repo 1.0.0'
+          for name in python node shell rust; do
+            verified/Run-Any-Repo/run-any-repo "verified/Run-Any-Repo/examples/$name" --plan |
+              jq -e --arg name "$name" '.runtime == $name and .execution == false' > /dev/null
+          done
+      - name: Publish download on the existing private repository
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          tag=v1.0.0
+          asset=Run-Any-Repo-v1.0.0-linux-x86_64.zip
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Release already exists; leaving its files unchanged."
+            exit 0
+          fi
+          cat > /tmp/rar-release-notes.md <<'EOF'
+          Download the ZIP below for Linux x86-64 or WSL2 on Windows x86-64. No Rust installation is required.
+          
+          1. Extract the ZIP and open a Linux or WSL terminal in the Run-Any-Repo folder.
+          2. Preview: `./run-any-repo examples/python --plan`
+          3. Run: `./run-any-repo examples/python --pull` (requires rootless Podman).
+          
+          This release supports Python, Node.js, shell, and Rust project examples. Running inside a container, nonzero exit propagation and timeout were checked in the GitHub Actions rootless Podman smoke tests. The ZIP includes instructions and examples. Use the accompanying SHA-256 file to verify the download.
+          EOF
+          gh release create "$tag" "dist/$asset" "dist/$asset.sha256" \
+            --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title 'Run Any Repo v1.0.0' \
+            --latest --notes-file /tmp/rar-release-notes.md
+          gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json url,tagName,isDraft,isPrerelease,assets
