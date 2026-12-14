@@ -13,7 +13,7 @@ jobs:
   release:
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-26.04
-    timeout-minutes: 12
+    timeout-minutes: 18
     permissions:
       contents: write
     steps:
@@ -27,24 +27,45 @@ jobs:
           set -eu
           rustup target add --toolchain stable x86_64-unknown-linux-musl
           cargo +stable build --locked --release --target x86_64-unknown-linux-musl
+      - name: Check the desktop window on a virtual display
+        run: |
+          set -eu
+          missing=0
+          for command in zenity xvfb-run xauth xdotool; do
+            command -v "$command" >/dev/null || missing=1
+          done
+          if test "$missing" -eq 1; then
+            sudo apt-get update -qq
+            sudo apt-get install -y --no-install-recommends zenity xvfb xauth xdotool
+          fi
+          APP="$(pwd)/target/x86_64-unknown-linux-musl/release/run-any-repo" \
+            GDK_BACKEND=x11 timeout 20s xvfb-run -a sh -eu -c '
+              "$APP" --gui & pid=$!
+              trap "kill $pid 2>/dev/null || true" EXIT
+              window=$(timeout 8s xdotool search --sync --onlyvisible --name "^Run Any Repo$" | head -n 1)
+              test -n "$window"
+              xdotool windowfocus --sync "$window"
+              xdotool key --clearmodifiers Escape
+              wait "$pid"
+            '
       - name: Package and verify quick download
         run: |
           set -eu
           folder=Run-Any-Repo
-          asset=Run-Any-Repo-v1.0.0-linux-x86_64.zip
+          asset=Run-Any-Repo-v1.0.1-linux-x86_64.zip
           mkdir -p "dist/$folder"
           install -m 755 target/x86_64-unknown-linux-musl/release/run-any-repo "dist/$folder/run-any-repo"
           cp README.md "dist/$folder/README.md"
           cp -R examples "dist/$folder/examples"
           cp -R docs "dist/$folder/docs"
           cat > "dist/$folder/START-HERE.txt" <<'EOF'
-          Run Any Repo v1.0.0 for Linux x86-64 and x86-64 WSL2
+          Run Any Repo v1.0.1 for Linux x86-64 and x86-64 WSL2
           
           Open a terminal in this folder. If required: chmod +x run-any-repo
           Check: ./run-any-repo --version
           Preview (no Podman needed): ./run-any-repo examples/python --plan
           Run (requires rootless Podman): ./run-any-repo examples/python --pull
-          Desktop dialog (requires Zenity and a display): ./run-any-repo --gui
+          Desktop dialog (requires Zenity and a display): ./run-any-repo --gui\n          Paste a GitHub link and click Run, or click Choose Folder. Use Options to preview or download a runtime image.
 
           Downloads from public GitHub require curl. See README.md for scope.
           EOF
@@ -54,7 +75,7 @@ jobs:
           sha256sum "$asset" > "$asset.sha256"
           mkdir verified
           unzip -q "$asset" -d verified
-          test "$(verified/Run-Any-Repo/run-any-repo --version)" = 'run-any-repo 1.0.0'
+          test "$(verified/Run-Any-Repo/run-any-repo --version)" = 'run-any-repo 1.0.1'
           for name in python node shell rust; do
             verified/Run-Any-Repo/run-any-repo "verified/Run-Any-Repo/examples/$name" --plan |
               jq -e --arg name "$name" '.runtime == $name and .execution == false' > /dev/null
@@ -64,8 +85,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -eu
-          tag=v1.0.0
-          asset=Run-Any-Repo-v1.0.0-linux-x86_64.zip
+          tag=v1.0.1
+          asset=Run-Any-Repo-v1.0.1-linux-x86_64.zip
           if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             echo "Release already exists; leaving its files unchanged."
             exit 0
@@ -77,9 +98,9 @@ jobs:
           2. Preview: `./run-any-repo examples/python --plan`
           3. Run: `./run-any-repo examples/python --pull` (requires rootless Podman).
           
-          This release supports Python, Node.js, shell, and Rust project examples. Running inside a container, nonzero exit propagation and timeout were checked in the GitHub Actions rootless Podman smoke tests. The ZIP includes instructions and examples. Use the accompanying SHA-256 file to verify the download.
+          The desktop UI has one URL field, Run and Choose Folder buttons, and a separate Options dialog. The app, README and download instructions are in English.\n          \n          This release supports Python, Node.js, shell, and Rust project examples. Running inside a container, nonzero exit propagation and timeout were checked in the GitHub Actions rootless Podman smoke tests. The ZIP includes instructions and examples. Use the accompanying SHA-256 file to verify the download.
           EOF
           gh release create "$tag" "dist/$asset" "dist/$asset.sha256" \
-            --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title 'Run Any Repo v1.0.0' \
+            --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title 'Run Any Repo v1.0.1' \
             --latest --notes-file /tmp/rar-release-notes.md
           gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json url,tagName,isDraft,isPrerelease,assets

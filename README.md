@@ -1,54 +1,45 @@
 # Run Any Repo
 
-Preview a GitHub repository, then run supported projects in a local, offline Podman container.
+Preview a public GitHub repository or run a local project in an offline Podman container. Supports Python, Node.js, shell, and Rust projects.
 
 ![Verified Express preview: Node.js, node index.js, network off; no code executed.](docs/preview.svg)
 
-أداة **Rust** محلية: أعطها مجلد مشروع أو رابط GitHub عام. تحاول تحديد نقطة التشغيل وتنفذ الأمر داخل حاوية Podman معزولة عن الشبكة. تقدر أيضًا تعرض الخطة قبل تشغيل أي كود.
+## Quick start
 
-## تشغيل سريع على Linux أو Windows (WSL2)
-
-1. جهّز [Podman](https://podman.io/docs/installation) **rootless** إصدار 5.4 أو أحدث في Linux أو داخل نفس توزيعة WSL2 اللي بتشغّل منها الأداة. تحتاج بيئة cgroup v2 فيها systemd، وما بتشغّل الأداة بـ `sudo`. للوصول إلى روابط GitHub تحتاج `curl`. للواجهة الرسومية تحتاج `zenity` وجلسة سطح مكتب أو WSLg.
-2. نزّل المصدر وافتح الطرفية **من داخل Linux أو WSL** في مجلد `run-any-repo-rust`. ابنِ من المصدر بـ `cargo build --locked --release` ثم جرّب `./target/release/run-any-repo --version`.
-3. افتح الواجهة بـ `./target/release/run-any-repo --gui`. ألصق رابط GitHub أو اختر مجلدًا محليًا، ثم اختر **Run offline** واضغط **Go**. تحتاج صورة التشغيل موجودة مسبقًا أو تختار **Run + allow image pull** للمرة الأولى.
-
-## Examples
+Download the Linux x86-64 ZIP from [Releases](../../releases/latest). It also works in WSL2 on x86-64 Windows. Extract it and open a Linux or WSL terminal in the extracted folder. Rust is not required.
 
 ```sh
-# Preview only: no Podman or runtime image required
-./target/release/run-any-repo examples/python --plan
-./target/release/run-any-repo https://github.com/expressjs/express --ref 4.18.2 --plan
-
-# Run included, dependency-free examples in rootless Podman
-./target/release/run-any-repo examples/python --pull
-./target/release/run-any-repo examples/node --pull
-./target/release/run-any-repo examples/shell --pull
-./target/release/run-any-repo examples/rust --pull
-
-# Choose an exact runtime and command when auto-detection cannot pick one
-./target/release/run-any-repo ./my-project --runtime python --timeout 60 -- python tools/main.py
+chmod +x run-any-repo
+./run-any-repo --gui
 ```
 
-The runtime can be `auto`, `python`, `node`, `shell`, or `rust`. Use `--ref` to select a GitHub commit, branch or tag. Prefer a commit ID for repeatability. If the repository needs a different runtime version or preinstalled dependencies, pass an OCI image you trust with `--image REGISTRY/PATH:TAG`. Custom images must contain /bin/sh, mkdir, and cp, and include your runtime or dependencies. Use a pinned digest when reproducibility matters.
+Paste a public GitHub URL and click **Run**, or click **Choose Folder**. Open **Options** to preview, choose a runtime, set a timeout, or approve an image download.
 
-## Scope and isolation
+The desktop app needs Zenity and a graphical Linux or WSLg session. Running a project needs [rootless Podman 5.4+](https://podman.io/docs/installation) with systemd and cgroup v2; run as a regular user, not with `sudo`. Fetching a public GitHub project needs `curl`.
 
-- This runs supported projects, not literally every repository. It does not install arbitrary dependencies, run Dockerfiles, log in to private repositories, fetch submodules/LFS, or expose a long-running web service.
-- Public GitHub snapshots can be downloaded on the host. `--pull` permits downloading a runtime image. Neither grants network access to project code. Project execution uses a staged copy; it cannot write back to the original checkout.
-- The runner requires local rootless Podman, an unprivileged container user, default seccomp, and resource controls. Runtime network, host credentials and container sockets are not exposed. It fails closed if the required setup is missing.
-- A container shares the host kernel. Use a patched runtime and a separate disposable VM for code from unknown parties. Choose project directories without secrets. Use only trusted images.
-- By default a run is limited to 30 seconds. `--timeout` takes 1–300 seconds. Exit 124 means timeout. Logs are bounded. The UI is local, not a hosted endpoint.
-
-## Verification
-
-GitHub Actions runs the Rust test suite and a separate smoke test with real Podman on the included fixtures. Check the Actions tab for the current result. Do not treat a successful preview as a successful container run.
+## Command line
 
 ```sh
-cargo test --locked
-# On a supported rootless Podman machine, warm the four runtime images first:
-podman pull docker.io/library/python:3.12-slim
-podman pull docker.io/library/node:22-bookworm-slim
-podman pull docker.io/library/debian:bookworm-slim
-podman pull docker.io/library/rust:1-bookworm
-RAR_TEST_PODMAN=1 cargo test --locked --test podman_smoke -- --ignored
+# Inspect the launch plan. Podman is not needed.
+./run-any-repo examples/python --plan
+./run-any-repo https://github.com/expressjs/express --ref 4.18.2 --plan
+
+# Download the selected runtime image if needed, then run the project offline.
+./run-any-repo examples/python --pull
+
+# Choose an exact runtime and command.
+./run-any-repo ./my-project --runtime python --timeout 60 -- python tools/main.py
 ```
+
+To build from source, use `cargo build --locked --release` (Rust 1.85+), then replace `./run-any-repo` with `./target/release/run-any-repo` in the examples.
+
+## What it can run
+
+- **Supported:** conventional entry points in Python, Node.js, shell, and Rust projects. Use `--ref` to pin a public GitHub commit, tag, or branch.
+- **Not automatic:** dependency installation, Dockerfile builds, private repo authentication, Git submodules, Git LFS, or exposing an application port. Use `--image REGISTRY/PATH:TAG` with a trusted image that already has the required runtime and dependencies. It must include `/bin/sh`, `mkdir`, and `cp`.
+- **Isolation:** project code has no network and runs as an unprivileged container user on a staged copy. The original project directory is not mounted. Use a separate disposable VM for unknown code; a container still shares the host kernel. Do not select a folder containing secrets.
+- **Limits:** the default timeout is 30 seconds (range: 1–300). Timeout returns exit code 124. Logs and resources are bounded. If Podman or its required isolation is unavailable, the app refuses to execute project code on the host.
+
+## Testing
+
+Use `cargo test --locked` for the standard test suite. [GitHub Actions](../../actions) also runs six real rootless Podman smoke tests against the bundled examples.

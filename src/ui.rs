@@ -7,14 +7,26 @@ use std::process::{Child, Command, Stdio};
 use std::thread;
 use std::time::Duration;
 
+const QUICK: &[&str] = &[
+    "--entry",
+    "--title=Run Any Repo",
+    "--width=520",
+    "--ok-label=Run",
+    "--extra-button=Choose Folder",
+    "--extra-button=Options",
+    "--text=Paste a public GitHub link to run it offline.",
+];
 const FORM: &[&str] = &[
-    "--forms", "--title=Run Any Repo", "--width=640", "--ok-label=Go",
-    "--text=Paste a public https://github.com/owner/repo link, or leave it blank to choose a folder.\nRun uses local rootless Podman. Choose reviewed projects without secrets.\nPreview reads a snapshot without running code. Image downloads require opt-in.",
+    "--forms",
+    "--title=Run Any Repo - Options",
+    "--width=560",
+    "--ok-label=Continue",
+    "--text=Set optional run preferences. Leave the URL blank to choose a folder.",
     "--separator=|",
     "--add-entry=GitHub URL",
     "--add-entry=Git ref (optional)",
     "--add-combo=Action (default: run offline)",
-    "--combo-values=Run offline|Preview only|Run + allow image pull",
+    "--combo-values=Run offline|Preview only|Run and download image",
     "--add-combo=Runtime (default: auto)",
     "--combo-values=auto|python|node|shell|rust",
     "--add-entry=Timeout (1–300 s, default 30)",
@@ -28,6 +40,38 @@ struct Request {
     source: String,
     options: Vec<String>,
     preview: bool,
+}
+
+fn public_project_url(source: &str) -> bool {
+    source.strip_prefix("https://github.com/").is_some_and(|s| {
+        let path = s.strip_suffix('/').unwrap_or(s);
+        path.len() <= 150
+            && path.split('/').count() == 2
+            && path.split('/').all(|part| {
+                !matches!(part, "" | "." | "..")
+                    && part
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+            })
+    })
+}
+
+fn quick_request(raw: &str) -> Result<Request, &'static str> {
+    let source = raw.strip_suffix('\n').unwrap_or(raw).trim_matches(' ');
+    if source.chars().any(char::is_control)
+        || (!source.is_empty() && source != "Choose Folder" && !public_project_url(source))
+    {
+        return Err("Paste a public GitHub URL, or choose a local folder.");
+    }
+    Ok(Request {
+        source: if source == "Choose Folder" {
+            String::new()
+        } else {
+            source.to_owned()
+        },
+        options: Vec::new(),
+        preview: false,
+    })
 }
 
 fn parse_form(raw: &str) -> Result<Request, &'static str> {
@@ -49,21 +93,8 @@ fn parse_form(raw: &str) -> Result<Request, &'static str> {
     if source.is_empty() && !reference.is_empty() {
         return Err("A Git ref only applies to a public GitHub URL.");
     }
-    if !source.is_empty() {
-        let valid = source.strip_prefix("https://github.com/").is_some_and(|s| {
-            let path = s.strip_suffix('/').unwrap_or(s);
-            path.len() <= 150
-                && path.split('/').count() == 2
-                && path.split('/').all(|part| {
-                    !matches!(part, "" | "." | "..")
-                        && part
-                            .bytes()
-                            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
-                })
-        });
-        if !valid {
-            return Err("Use a public https://github.com/owner/repo URL. For a local folder, leave the URL blank.");
-        }
+    if !source.is_empty() && !public_project_url(source) {
+        return Err("Use a public https://github.com/owner/repo URL. For a local folder, leave the URL blank.");
     }
     if reference.len() > 200
         || reference.starts_with('-')
@@ -93,8 +124,8 @@ fn parse_form(raw: &str) -> Result<Request, &'static str> {
     match action {
         "" | "Run offline" => {}
         "Preview only" => options.push("--plan".into()),
-        "Run + allow image pull" => options.push("--pull".into()),
-        _ => return Err("Choose Run offline, Preview only or Run + allow image pull."),
+        "Run and download image" => options.push("--pull".into()),
+        _ => return Err("Choose Run offline, Preview only, or Run and download image."),
     }
     Ok(Request {
         source: source.into(),
@@ -105,7 +136,10 @@ fn parse_form(raw: &str) -> Result<Request, &'static str> {
 
 fn dialog(bin: &Path) -> Command {
     let mut cmd = Command::new(bin);
-    cmd.current_dir("/").stdin(Stdio::null());
+    cmd.current_dir("/")
+        .stdin(Stdio::null())
+        .env("LC_ALL", "C.UTF-8")
+        .env("LANGUAGE", "en");
     cmd
 }
 
@@ -114,7 +148,13 @@ fn ask(bin: &Path, options: &[&str]) -> Result<Option<String>, String> {
         .args(options)
         .output()
         .map_err(|e| e.to_string())?;
+    let extra = options == QUICK
+        && matches!(
+            output.stdout.strip_suffix(b"\n").unwrap_or(&output.stdout),
+            b"Choose Folder" | b"Options"
+        );
     match output.status.code() {
+        Some(1) if extra => Ok(Some(String::from_utf8_lossy(&output.stdout).into_owned())),
         Some(0) => String::from_utf8(output.stdout)
             .map(Some)
             .map_err(|_| "The desktop returned non-UTF-8 text.".into()),
@@ -278,10 +318,18 @@ fn show_result(bin: &Path, title: &str, text: &str) -> Result<(), String> {
 }
 
 fn session(bin: &Path) -> Result<i32, String> {
-    let Some(raw) = ask(bin, FORM)? else {
+    let Some(raw) = ask(bin, QUICK)? else {
         return Ok(0);
     };
-    let mut request = match parse_form(&raw) {
+    let request = if raw.strip_suffix('\n').unwrap_or(&raw) == "Options" {
+        let Some(advanced) = ask(bin, FORM)? else {
+            return Ok(0);
+        };
+        parse_form(&advanced)
+    } else {
+        quick_request(&raw)
+    };
+    let mut request = match request {
         Ok(request) => request,
         Err(message) => {
             dialog(bin)
@@ -306,7 +354,7 @@ fn session(bin: &Path) -> Result<i32, String> {
                 if request.preview {
                     "--ok-label=Preview plan"
                 } else {
-                    "--ok-label=Run Repo"
+                    "--ok-label=Run"
                 },
             ],
         )?
@@ -319,7 +367,16 @@ fn session(bin: &Path) -> Result<i32, String> {
         }
         request.source = folder.to_owned();
     }
-    let (code, body) = execute(bin, &request)?;
+    let (code, mut body) = execute(bin, &request)?;
+    if code != 0
+        && !request.preview
+        && body.contains("image")
+        && !request.options.iter().any(|arg| arg == "--pull")
+    {
+        body.push_str(
+            "\nIf the runtime image is missing, open Options and choose Run and download image.\n",
+        );
+    }
     let title = match (code, request.preview) {
         (0, true) => "Plan · no code executed".to_owned(),
         (0, false) => "Completed · exit 0".to_owned(),
@@ -377,8 +434,19 @@ mod tests {
         let default = parse_form("||||\n").unwrap();
         assert!(default.source.is_empty());
         assert_eq!(default.options, ["--runtime=auto", "--timeout=30"]);
-        let pull = parse_form("||Run + allow image pull|node|20").unwrap();
+        let pull = parse_form("||Run and download image|node|20").unwrap();
         assert_eq!(pull.options, ["--runtime=node", "--timeout=20", "--pull"]);
+    }
+
+    #[test]
+    fn quick_run_is_offline_and_uses_safe_defaults() {
+        let quick = quick_request("https://github.com/example/repo\n").unwrap();
+        assert!(quick.options.is_empty() && !quick.preview);
+        assert!(quick_request("Choose Folder\n").unwrap().source.is_empty());
+        assert!(quick_request("https://github.com/x/y|--pull\n").is_err());
+        assert!(quick_request("https://github.com/x/y\nhttps://github.com/z/a\n").is_err());
+        assert!(QUICK.contains(&"--ok-label=Run"));
+        assert!(!QUICK.iter().any(|arg| arg.starts_with("--add-")));
     }
 
     #[test]
