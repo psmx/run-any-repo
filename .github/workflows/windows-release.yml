@@ -5,6 +5,7 @@ on:
     branches: [main]
     paths:
       - .github/workflows/windows-release.yml
+      - 'packaging/windows/**'
   workflow_dispatch:
 
 permissions:
@@ -148,7 +149,7 @@ jobs:
             Version = $env:VERSION
           }
           & .\packaging\windows\build.ps1 @params
-      - name: Verify installation, Start menu, native preview, UI smoke and removal
+      - name: Verify per-user MSI registration, Start menu, native preview, UI smoke and removal
         shell: pwsh
         run: |
           $out = "$env:RUNNER_TEMP\msi-output"

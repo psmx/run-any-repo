@@ -37,9 +37,48 @@ function Invoke-Checked {
     } finally { $proc.Dispose() }
 }
 
+# Query the Windows Installer registration for this product family, not a
+# particular registry view. Do not use Win32_Product, which can trigger repairs.
+Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+using System.Text;
+
+public static class RunAnyRepoMsiReadOnly {
+    [DllImport("msi.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
+    public static extern uint MsiEnumRelatedProductsW(
+        string upgradeCode, uint reserved, uint index, StringBuilder productCode);
+
+    [DllImport("msi.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
+    private static extern uint MsiGetProductInfoW(
+        string productCode, string attribute, StringBuilder result, ref uint length);
+
+    public static string Read(string productCode, string attribute) {
+        uint length = 512;
+        var result = new StringBuilder((int)length);
+        var rc = MsiGetProductInfoW(productCode, attribute, result, ref length);
+        if (rc != 0) throw new InvalidOperationException("MSI " + attribute + " error: " + rc);
+        return result.ToString();
+    }
+}
+'@
+
 function Get-Registration {
-    Get-ItemProperty -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*' -ErrorAction SilentlyContinue |
-        Where-Object -Property DisplayName -EQ 'Run Any Repo'
+    $upgrade = '{CBF4E4CD-C2AC-450D-B0E9-5B807AD91321}'
+    for ([uint32] $i = 0; ; $i++) {
+        $buffer = [Text.StringBuilder]::new(39)
+        $rc = [RunAnyRepoMsiReadOnly]::MsiEnumRelatedProductsW($upgrade, 0, $i, $buffer)
+        if ($rc -eq 259) { break } # ERROR_NO_MORE_ITEMS
+        if ($rc -ne 0) { throw "Could not enumerate the MSI product family: $rc" }
+        $code = $buffer.ToString()
+        [pscustomobject]@{
+            ProductCode = $code
+            DisplayName = [RunAnyRepoMsiReadOnly]::Read($code, 'InstalledProductName')
+            DisplayVersion = [RunAnyRepoMsiReadOnly]::Read($code, 'VersionString')
+            Publisher = [RunAnyRepoMsiReadOnly]::Read($code, 'Publisher')
+            Assignment = [RunAnyRepoMsiReadOnly]::Read($code, 'AssignmentType')
+        }
+    }
 }
 
 $out = (Resolve-Path -LiteralPath $OutputDirectory).Path
@@ -72,10 +111,15 @@ try {
     Invoke-Msi '/i' 'install.log'
     $installed = $true
     $registration = @(Get-Registration)
-    if ($registration.Count -ne 1 -or $registration[0].DisplayVersion -ne $Version -or
-        $registration[0].Publisher -ne 'Run Any Repo' -or -not $registration[0].UninstallString) {
-        throw 'Incorrect Add/Remove Programs registration.'
+    if ($registration.Count -ne 1 -or $registration[0].DisplayName -ne 'Run Any Repo' -or
+        $registration[0].DisplayVersion -notin @($Version, "$Version.0") -or
+        $registration[0].Publisher -ne 'Run Any Repo' -or $registration[0].Assignment -ne '0') {
+        throw "Unexpected per-user MSI registration count=$($registration.Count) data=$($registration | ConvertTo-Json -Compress)"
     }
+    if (Select-String -LiteralPath (Join-Path $out 'install.log') -Quiet -Pattern '^Property\([SC]\): (ARPSYSTEMCOMPONENT|ARPNOREMOVE) = 1$') {
+        throw 'The installed MSI disabled its Add/Remove Programs entry.'
+    }
+    Write-Host "Per-user MSI registered: $($registration[0].DisplayName) $($registration[0].DisplayVersion)"
     foreach ($name in @('run-any-repo-desktop.exe', 'run-any-repo-cli.exe', 'run-any-repo-linux')) {
         $original = Get-FileHash -LiteralPath (Join-Path $out "payload\$name") -Algorithm SHA256
         $copy = Get-FileHash -LiteralPath (Join-Path $directory $name) -Algorithm SHA256
