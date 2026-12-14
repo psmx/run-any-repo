@@ -86,6 +86,7 @@ pub fn run(
     timeout: u64,
     pull: bool,
     image: Option<&str>,
+    prepare_dependencies: bool,
 ) -> Result<RunResult, String> {
     let target = image.unwrap_or(&plan.image);
     validate_image(target)?;
@@ -108,11 +109,18 @@ pub fn run(
     #[cfg(target_os = "linux")]
     {
         let source = linux::snapshot(root)?;
-        linux::Engine::local()?.launch(source, plan, timeout, pull, target)
+        linux::Engine::local()?.launch(
+            source,
+            plan,
+            timeout,
+            pull,
+            target,
+            prepare_dependencies && image.is_none(),
+        )
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = (root, pull);
+        let _ = (root, pull, prepare_dependencies);
         Err("Execution requires local rootless Podman on Linux or WSL2. Use --plan to inspect without running.".into())
     }
 }
@@ -151,6 +159,16 @@ if ! limits_ok; then
 fi
 umask 077
 mkdir /tmp/home /tmp/project
+if [ "${RAR_PYTHON_WHEELS:-}" = 1 ]; then
+    export PIP_CONFIG_FILE=/dev/null
+    python -I -m pip --isolated --disable-pip-version-check install --no-index --no-cache-dir \
+        --only-binary=:all: --require-hashes --find-links=/wheels \
+        --target /tmp/dependencies -r /wheels/requirements.txt || {
+            echo 'Offline Python dependency install failed. Pin every required dependency in requirements.txt.' >&2
+            exit 125
+        }
+    export PYTHONPATH=/tmp/dependencies
+fi
 cp -R /src/. /tmp/project/
 cd /tmp/project
 exec "$@"
@@ -428,6 +446,7 @@ exec "$@"
             plan: &Plan,
             timeout: u64,
             target: &str,
+            wheels: Option<&str>,
         ) -> Command {
             let mut cmd = self.command("run");
             cmd.arg("--rm").arg(format!("--name={name}")).args([
@@ -467,6 +486,11 @@ exec "$@"
             if plan.runtime == "rust" && target == plan.image {
                 cmd.arg("--env=CARGO_HOME=/tmp/home/.cargo");
             }
+            if let Some(wheels) = wheels {
+                cmd.arg("--env=RAR_PYTHON_WHEELS=1").arg(format!(
+                    "--mount=type=bind,src={wheels},dst=/wheels,ro=true,bind-nonrecursive,relabel=private"
+                ));
+            }
             cmd.arg(format!(
                 "--mount=type=bind,src={source},dst=/src,ro=true,bind-nonrecursive,relabel=private"
             ))
@@ -498,20 +522,52 @@ exec "$@"
             timeout: u64,
             pull: bool,
             target: &str,
+            prepare_dependencies: bool,
         ) -> Result<RunResult, String> {
             let mut info = self.command("info");
             info.arg("--format=json");
             preflight(&checked(info, 15, "preflight", true)?)?;
-            if pull {
-                let mut cmd = self.command("pull");
-                cmd.args(["--quiet", "--tls-verify=true", "--authfile"])
-                    .arg(self.home.path().join("auth.json"))
-                    .arg(target);
-                checked(cmd, 180, "image pull", true)?;
+            let mut image = self.command("image");
+            image.args(["exists", target]);
+            let cached = execute(image, Duration::from_secs(15), true)?;
+            match (cached.returncode, cached.timed_out, pull) {
+                (0, false, _) => {}
+                (1, false, true) => {
+                    let mut cmd = self.command("pull");
+                    cmd.args(["--quiet", "--tls-verify=true", "--authfile"])
+                        .arg(self.home.path().join("auth.json"))
+                        .arg(target);
+                    checked(cmd, 180, "image pull", true)?;
+                }
+                (1, false, false) => {
+                    return Err(format!("The runtime image {target} is not cached. Allow an image download to continue."));
+                }
+                (130, _, _) => return Err("Execution interrupted.".into()),
+                (_, true, _) => return Err("Checking the local runtime image timed out.".into()),
+                _ => {
+                    return Err(format!(
+                        "Could not check the local runtime image: {}",
+                        cached.output.chars().take(1500).collect::<String>()
+                    ))
+                }
             }
             if is_cancelled() {
                 return Err("Execution interrupted.".into());
             }
+            let wheelhouse = if prepare_dependencies && plan.runtime == "python" {
+                crate::dependencies::prepare_python(Path::new(source))?
+            } else {
+                None
+            };
+            let wheels = wheelhouse.as_ref().map(|dir| dir.path().join("wheels"));
+            let wheels = wheels
+                .as_deref()
+                .map(|dir| {
+                    dir.to_str()
+                        .filter(|path| !path.contains([',', '"', ':', '\n', '\r']))
+                        .ok_or_else(|| "The wheelhouse path cannot safely be mounted.".to_string())
+                })
+                .transpose()?;
             let id = self
                 .home
                 .path()
@@ -519,7 +575,7 @@ exec "$@"
                 .and_then(|s| s.to_str())
                 .ok_or_else(|| "Invalid temporary name.".to_string())?;
             let name = format!("run-any-repo-{id}");
-            let cmd = self.run_cmd(&name, source, plan, timeout, target);
+            let cmd = self.run_cmd(&name, source, plan, timeout, target, wheels);
             let result = execute(cmd, Duration::from_secs(timeout), true);
             self.cleanup(&name)?;
             result
@@ -577,7 +633,7 @@ exec "$@"
             )
             .unwrap();
             let plan = plan();
-            let cmd = engine.run_cmd("job", "/tmp/staged", &plan, 5, &plan.image);
+            let cmd = engine.run_cmd("job", "/tmp/staged", &plan, 5, &plan.image, None);
             let args: Vec<_> = cmd.get_args().map(|a| a.to_str().unwrap()).collect();
             for flag in [
                 "--remote=false", "--pull=never", "--network=none", "--http-proxy=false",
@@ -707,7 +763,8 @@ set -eu
 printf '%s\n' "$4" >> "$HOME/events"
 case "$4" in
   info) /bin/cat "$HOME/info" ;;
-  pull) test -s "$HOME/auth.json" ;;
+  image) test "$5" = exists; test ! -f "$HOME/no-image" ;;
+  pull) test -s "$HOME/auth.json"; /bin/rm -f "$HOME/no-image" ;;
   run) printf '%s\n' "$6" > "$HOME/name"
        if [ -f "$HOME/slow" ]; then exec /bin/sleep 5; fi
        printf 'fixture only'; exit 9 ;;
@@ -728,18 +785,24 @@ esac
             let p = plan();
             let events = engine.home.path().join("events");
             let result = engine
-                .launch("/tmp/staged", &p, 3, false, &p.image)
+                .launch("/tmp/staged", &p, 3, false, &p.image, false)
                 .unwrap();
             assert_eq!(result.output, "fixture only");
             assert_eq!(result.returncode, 9);
-            assert_eq!(fs::read_to_string(&events).unwrap(), "info\nrun\nrm\n");
+            assert_eq!(
+                fs::read_to_string(&events).unwrap(),
+                "info\nimage\nrun\nrm\n"
+            );
             fs::write(engine.home.path().join("slow"), "").unwrap();
-            let result = engine.launch("/tmp/staged", &p, 1, true, &p.image).unwrap();
+            fs::write(engine.home.path().join("no-image"), "").unwrap();
+            let result = engine
+                .launch("/tmp/staged", &p, 1, true, &p.image, false)
+                .unwrap();
             assert_eq!(result.returncode, 124);
             assert!(result.timed_out);
             assert_eq!(
                 fs::read_to_string(events).unwrap(),
-                "info\nrun\nrm\ninfo\npull\nrun\nrm\n"
+                "info\nimage\nrun\nrm\ninfo\nimage\npull\nrun\nrm\n"
             );
         }
 
@@ -748,7 +811,9 @@ esac
             let engine = fixture();
             fs::write(engine.home.path().join("info"), "{}").unwrap();
             let p = plan();
-            assert!(engine.launch("/tmp/staged", &p, 1, true, &p.image).is_err());
+            assert!(engine
+                .launch("/tmp/staged", &p, 1, true, &p.image, false)
+                .is_err());
             assert_eq!(
                 fs::read_to_string(engine.home.path().join("events")).unwrap(),
                 "info\n"
@@ -761,12 +826,35 @@ esac
             fs::write(engine.home.path().join("fail-cleanup"), "").unwrap();
             let p = plan();
             let err = engine
-                .launch("/tmp/staged", &p, 3, false, &p.image)
+                .launch("/tmp/staged", &p, 3, false, &p.image, false)
                 .unwrap_err();
             assert!(err.contains("Could not confirm cleanup of run-any-repo-"));
             assert_eq!(
                 fs::read_to_string(engine.home.path().join("events")).unwrap(),
-                "info\nrun\nrm\nrm\n"
+                "info\nimage\nrun\nrm\nrm\n"
+            );
+        }
+
+        #[test]
+        fn only_downloads_a_missing_image_when_allowed() {
+            let engine = fixture();
+            let p = plan();
+            let events = engine.home.path().join("events");
+            engine
+                .launch("/tmp/staged", &p, 3, true, &p.image, false)
+                .unwrap();
+            assert_eq!(
+                fs::read_to_string(&events).unwrap(),
+                "info\nimage\nrun\nrm\n"
+            );
+            fs::write(engine.home.path().join("no-image"), "").unwrap();
+            let error = engine
+                .launch("/tmp/staged", &p, 3, false, &p.image, false)
+                .unwrap_err();
+            assert!(error.contains("is not cached"));
+            assert_eq!(
+                fs::read_to_string(events).unwrap(),
+                "info\nimage\nrun\nrm\ninfo\nimage\n"
             );
         }
     }

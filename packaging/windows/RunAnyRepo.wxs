@@ -1,0 +1,53 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <!-- Keep the UpgradeCode and component GUIDs stable across releases.
+       No custom actions: installing never starts WSL or executes payloads. -->
+  <Package Name="Run Any Repo" Manufacturer="Run Any Repo"
+           Version="$(PackageVersion)" Language="1033"
+           UpgradeCode="CBF4E4CD-C2AC-450D-B0E9-5B807AD91321"
+           Scope="perUser" InstallerVersion="500" Compressed="yes">
+    <MajorUpgrade Schedule="afterInstallInitialize"
+                  DowngradeErrorMessage="A newer version of Run Any Repo is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+    <Property Id="ARPNOMODIFY" Value="1" />
+    <Property Id="ARPCOMMENTS" Value="Preview projects on Windows. Run them using rootless Podman in WSL2." />
+
+    <StandardDirectory Id="LocalAppDataFolder">
+      <Directory Id="INSTALLFOLDER" Name="Run Any Repo">
+        <Component Id="Desktop" Guid="D1E41026-E94E-427E-9AE3-A2854AE68303" Bitness="always64">
+          <File Id="DesktopFile" Source="$(PayloadDir)\run-any-repo-desktop.exe" />
+          <RegistryValue Root="HKCU" Key="Software\RunAnyRepo" Name="Desktop"
+                         Type="string" Value="[ProductVersion]" KeyPath="yes" />
+          <RemoveFolder Id="RemoveAppFolderIfEmpty" On="uninstall" />
+        </Component>
+        <Component Id="NativeCli" Guid="E2BB2CF0-C8E9-4181-B849-CAD520624A21" Bitness="always64">
+          <File Id="NativeCliFile" Source="$(PayloadDir)\run-any-repo-cli.exe" />
+          <RegistryValue Root="HKCU" Key="Software\RunAnyRepo" Name="NativeCli"
+                         Type="string" Value="[ProductVersion]" KeyPath="yes" />
+        </Component>
+        <Component Id="LinuxRunner" Guid="B71EB10F-00FE-45FC-93B6-02F9D3FDC53F" Bitness="always64">
+          <File Id="LinuxFile" Source="$(PayloadDir)\run-any-repo-linux" />
+          <RegistryValue Root="HKCU" Key="Software\RunAnyRepo" Name="LinuxRunner"
+                         Type="string" Value="[ProductVersion]" KeyPath="yes" />
+        </Component>
+      </Directory>
+    </StandardDirectory>
+
+    <StandardDirectory Id="ProgramMenuFolder">
+      <Component Id="Menu" Guid="26AFF0FF-5A37-4D44-889A-61E4E27A0458" Bitness="always64">
+        <Shortcut Id="DesktopMenu" Name="Run Any Repo" Advertise="no"
+                  Target="[#DesktopFile]" WorkingDirectory="INSTALLFOLDER"
+                  Description="Preview or run a project with Run Any Repo" />
+        <RegistryValue Root="HKCU" Key="Software\RunAnyRepo" Name="Menu"
+                       Type="string" Value="[ProductVersion]" KeyPath="yes" />
+      </Component>
+    </StandardDirectory>
+
+    <Feature Id="Main" Title="Run Any Repo" Level="1">
+      <ComponentRef Id="Desktop" />
+      <ComponentRef Id="NativeCli" />
+      <ComponentRef Id="LinuxRunner" />
+      <ComponentRef Id="Menu" />
+    </Feature>
+  </Package>
+</Wix>

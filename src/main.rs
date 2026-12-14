@@ -1,4 +1,6 @@
 //! Run Any Repo: plan and run a staged snapshot, never on the host.
+#[cfg(target_os = "linux")]
+mod dependencies;
 mod detect;
 mod runner;
 mod source;
@@ -23,6 +25,7 @@ Options:
   --timeout SECONDS 1–300 seconds; defaults to 30
   --image IMAGE     trusted operator-supplied OCI image
   --pull            permit fetching the chosen trusted image
+  --prepare-dependencies  download supported pinned Python wheels from PyPI
   --plan            inspect the snapshot without executing code
   --gui             launch the local desktop dialog
   -h, --help        show this help
@@ -39,6 +42,7 @@ struct Options {
     timeout: u64,
     image: Option<String>,
     pull: bool,
+    prepare_dependencies: bool,
     plan: bool,
     command: Option<Vec<String>>,
 }
@@ -63,6 +67,7 @@ fn parse(input: Vec<String>) -> Result<Action, String> {
     let mut timeout = 30;
     let mut image = None;
     let mut pull = false;
+    let mut prepare_dependencies = false;
     let mut plan = false;
     let mut command = None;
     while let Some(arg) = rest.next() {
@@ -117,6 +122,7 @@ fn parse(input: Vec<String>) -> Result<Action, String> {
             "--image" => image = Some(value()?),
             "--plan" if inline.is_none() => plan = true,
             "--pull" if inline.is_none() => pull = true,
+            "--prepare-dependencies" if inline.is_none() => prepare_dependencies = true,
             "--gui" => return Err("Use --gui on its own.".into()),
             "-h" | "--help" if inline.is_none() => return Ok(Action::Help),
             _ => return Err(format!("Unknown option {flag}. See --help.")),
@@ -127,6 +133,9 @@ fn parse(input: Vec<String>) -> Result<Action, String> {
     if plan && pull {
         return Err("--plan doesn't pull images; omit --pull.".into());
     }
+    if plan && prepare_dependencies {
+        return Err("--plan does not download dependencies; omit --prepare-dependencies.".into());
+    }
     Ok(Action::Project(Options {
         source,
         reference,
@@ -134,6 +143,7 @@ fn parse(input: Vec<String>) -> Result<Action, String> {
         timeout,
         image,
         pull,
+        prepare_dependencies,
         plan,
         command,
     }))
@@ -193,6 +203,7 @@ fn project(o: Options) -> Result<i32, String> {
         o.timeout,
         o.pull,
         o.image.as_deref(),
+        o.prepare_dependencies,
     )?;
     if !result.output.is_empty() {
         let output = plain_text(&result.output);

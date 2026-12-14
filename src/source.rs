@@ -446,7 +446,10 @@ fn walk(
         PathBuf::from(format!("/proc/self/fd/{}", directory.as_raw_fd()))
     };
     #[cfg(not(target_os = "linux"))]
-    let base = source;
+    let base = {
+        check_local(current)?;
+        source
+    };
 
     for entry in fs::read_dir(base)? {
         let entry = entry?;
