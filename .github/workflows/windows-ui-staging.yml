@@ -1,0 +1,164 @@
+name: Verify redesigned Windows MSI
+
+on:
+  push:
+    branches: [staging/windows-ui-v1.2.0]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: private-windows-ui-verification-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  VERSION: '1.2.0'
+  CARGO_TERM_COLOR: never
+  CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: rust-lld
+  DOTNET_CLI_TELEMETRY_OPTOUT: '1'
+
+jobs:
+  linux:
+    name: Static Linux runner and real rootless containers
+    runs-on: ubuntu-26.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Test and build the exact Linux payload
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup target add --toolchain stable x86_64-unknown-linux-musl
+          cargo +stable test --locked
+          cargo +stable build --locked --release --target x86_64-unknown-linux-musl --bin run-any-repo
+          mkdir -p transfer
+          install -m 0755 target/x86_64-unknown-linux-musl/release/run-any-repo transfer/run-any-repo-linux
+          exe=./transfer/run-any-repo-linux
+          test "$("$exe" --version)" = "run-any-repo $VERSION"
+          readelf -lW "$exe" > "$RUNNER_TEMP/program-headers.txt"
+          if grep -q 'INTERP' "$RUNNER_TEMP/program-headers.txt"; then
+            echo 'The WSL payload must not require a dynamic loader.' >&2
+            exit 1
+          fi
+          "$exe" examples/python --plan | jq -e '.runtime == "python" and .network == "off" and .execution == false'
+      - name: Cold then warm image selection on this disposable runner only
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = 'github-hosted'
+          test "$(id -u)" != 0
+          export XDG_RUNTIME_DIR="/run/user/$(id -u)"
+          podman info --format=json | jq -e '.host.security.rootless == true and .host.serviceIsRemote == false'
+          image=docker.io/library/python:3.12-slim
+          if podman image exists "$image"; then
+            podman image rm "$image"
+          fi
+          if podman image exists "$image"; then
+            echo 'Expected the Python test image to be absent.' >&2
+            exit 1
+          fi
+          for mode in cold warm; do
+            ./transfer/run-any-repo-linux examples/python --timeout 60 --pull | tee "$RUNNER_TEMP/$mode.txt"
+            grep -Fq '3 routes, 42 km in total.' "$RUNNER_TEMP/$mode.txt"
+            podman image exists "$image"
+          done
+          cmp "$RUNNER_TEMP/cold.txt" "$RUNNER_TEMP/warm.txt"
+      - name: Prepare a pinned wheel, then verify its use inside the offline container
+        shell: bash
+        run: |
+          set -euo pipefail
+          export XDG_RUNTIME_DIR="/run/user/$(id -u)"
+          ./transfer/run-any-repo-linux examples/python-deps --pull --prepare-dependencies | tee "$RUNNER_TEMP/python-deps.txt"
+          grep -Fq 'Verified Python dependency: example.com' "$RUNNER_TEMP/python-deps.txt"
+      - name: Exercise all four runtimes, timeout and nonzero exit
+        env:
+          RAR_TEST_PODMAN: '1'
+        shell: bash
+        run: |
+          set -euo pipefail
+          export XDG_RUNTIME_DIR="/run/user/$(id -u)"
+          podman pull docker.io/library/node:22-bookworm-slim
+          podman pull docker.io/library/debian:bookworm-slim
+          podman pull docker.io/library/rust:1-bookworm
+          cargo +stable test --locked --release --target x86_64-unknown-linux-musl --test podman_smoke -- --ignored
+      - name: Build and re-open the Linux ZIP
+        shell: bash
+        run: |
+          set -euo pipefail
+          archive="Run-Any-Repo-$VERSION-linux-x86_64.zip"
+          mkdir -p "$RUNNER_TEMP/linux-files"
+          install -m 0755 transfer/run-any-repo-linux "$RUNNER_TEMP/linux-files/run-any-repo"
+          cp -R examples README.md "$RUNNER_TEMP/linux-files/"
+          install -Dm 0644 docs/preview.svg "$RUNNER_TEMP/linux-files/docs/preview.svg"
+          (cd "$RUNNER_TEMP/linux-files" && zip -qr "$GITHUB_WORKSPACE/transfer/$archive" run-any-repo examples README.md docs/preview.svg)
+          unzip -q "transfer/$archive" -d "$RUNNER_TEMP/unpacked"
+          cmp transfer/run-any-repo-linux "$RUNNER_TEMP/unpacked/run-any-repo"
+          (cd "$RUNNER_TEMP/unpacked" && ./run-any-repo examples/rust --plan | jq -e '.runtime == "rust" and .execution == false')
+          (cd transfer && sha256sum run-any-repo-linux "$archive" > linux.sha256)
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: linux-tested
+          path: transfer/
+          if-no-files-found: error
+          retention-days: 7
+
+  windows:
+    name: Build, install, exercise and uninstall the x64 MSI
+    needs: linux
+    runs-on: windows-2025
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: linux-tested
+          path: transfer
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          dotnet-version: '10.0.x'
+      - name: Check the incoming hash and build the native Windows programs
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $entry = @(Get-Content transfer/linux.sha256 | Where-Object { $_ -match '^[a-f0-9]{64}  run-any-repo-linux$' })
+          if ($entry.Count -ne 1 -or (Get-FileHash transfer/run-any-repo-linux).Hash -ne $entry[0].Substring(0, 64)) {
+            throw 'Linux payload checksum mismatch.'
+          }
+          rustup target add --toolchain stable x86_64-pc-windows-msvc
+          if ($LASTEXITCODE) { throw 'Windows toolchain setup failed.' }
+          cargo +stable test --locked --target x86_64-pc-windows-msvc --bins
+          if ($LASTEXITCODE) { throw 'Windows binary tests failed.' }
+          cargo +stable build --locked --release --target x86_64-pc-windows-msvc --bin run-any-repo --bin run-any-repo-desktop
+          if ($LASTEXITCODE) { throw 'Windows release build failed.' }
+      - name: Build the per-user installer
+        shell: pwsh
+        run: |
+          $params = @{
+            WindowsBuild = 'target\x86_64-pc-windows-msvc\release'
+            LinuxRunner = 'transfer\run-any-repo-linux'
+            OutputDirectory = "$env:RUNNER_TEMP\msi-output"
+            Version = $env:VERSION
+          }
+          & .\packaging\windows\build.ps1 @params
+      - name: Verify per-user MSI registration, Start menu, native preview, UI smoke and removal
+        shell: pwsh
+        run: |
+          $out = "$env:RUNNER_TEMP\msi-output"
+          & .\packaging\windows\verify.ps1 -OutputDirectory $out -Version $env:VERSION
+          $name = "Run-Any-Repo-$env:VERSION-windows-x64.msi"
+          $path = Join-Path $out $name
+          $digest = (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant()
+          [IO.File]::WriteAllText((Join-Path $out 'windows.sha256'), "$digest  $name" + [char]10)
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-tested
+          path: |
+            ${{ runner.temp }}/msi-output/*.msi
+            ${{ runner.temp }}/msi-output/windows.sha256
+          if-no-files-found: error
+          retention-days: 7
+

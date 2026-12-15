@@ -3,6 +3,9 @@
 
 use super::wsl::ReadyState;
 
+#[path = "studio.rs"]
+mod studio;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Stage {
     Checking,
@@ -27,14 +30,14 @@ fn github_url(raw: &str) -> Result<String, &'static str> {
     let path = path.strip_suffix('/').unwrap_or(path);
     let (owner, name) = path.split_once('/').ok_or(BAD)?;
     let name = name.strip_suffix(".git").unwrap_or(name);
-    let ordinary = |b: u8| b.is_ascii_alphanumeric() || b"-_".contains(&b);
+    let ordinary = |b: u8| b.is_ascii_alphanumeric() || b == b'-';
     if !(1..=39).contains(&owner.len())
         || !owner.as_bytes()[0].is_ascii_alphanumeric()
         || !owner.as_bytes()[owner.len() - 1].is_ascii_alphanumeric()
         || !owner.bytes().all(ordinary)
         || !(1..=100).contains(&name.len())
         || matches!(name, "." | "..")
-        || !name.bytes().all(|b| ordinary(b) || b == b'.')
+        || !name.bytes().all(|b| ordinary(b) || b"._".contains(&b))
     {
         return Err(BAD);
     }
@@ -99,6 +102,50 @@ fn workflow(
     }
 }
 
+// Display the packaged CLI's known plan format, never a command to be executed.
+// If a newer CLI returns a different schema, show its original response instead.
+fn describe_plan(raw: &str) -> Option<String> {
+    let plan: serde_json::Value = serde_json::from_str(raw).ok()?;
+    if plan.get("execution")?.as_bool()? || plan.get("network")?.as_str()? != "off" {
+        return None;
+    }
+    let runtime = match plan.get("runtime")?.as_str()? {
+        "python" => "Python",
+        "node" => "Node.js",
+        "shell" => "Shell",
+        "rust" => "Rust",
+        other => other,
+    };
+    let args = plan.get("argv")?.as_array()?;
+    if args.is_empty() {
+        return None;
+    }
+    let command = args
+        .iter()
+        .map(|arg| {
+            let value = arg.as_str()?;
+            Some(
+                if !value.is_empty()
+                    && value
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"-._/:".contains(&b))
+                {
+                    value.to_owned()
+                } else {
+                    arg.to_string()
+                },
+            )
+        })
+        .collect::<Option<Vec<_>>>()?
+        .join(" ");
+    let image = plan.get("image")?.as_str()?;
+    let timeout = plan.get("timeout_seconds")?.as_u64()?;
+    let reason = plan.get("reason")?.as_str()?;
+    Some(format!(
+        "Runtime     {runtime}\nCommand     {command}\nImage       {image}\nNetwork     Disabled\nTime limit  {timeout} seconds\n\n{reason}"
+    ))
+}
+
 // The log is a read-only, plain Win32 EDIT control, never a web view or terminal.
 fn log_text(input: &str) -> String {
     let mut out = String::new();
@@ -128,7 +175,11 @@ pub use native::launch;
 
 #[cfg(windows)]
 mod native {
-    use super::{github_url, log_text, workflow, Outcome, Stage};
+    use super::studio::{
+        self, Button, ButtonState, Font, Frame, Layout, View, ACCENT as GREEN, ERROR,
+        MUTED as SUBTLE,
+    };
+    use super::{describe_plan, github_url, log_text, workflow, Outcome, Stage};
     use crate::wsl;
     use std::cell::Cell;
     use std::ptr::{null, null_mut};
@@ -136,39 +187,48 @@ mod native {
     use std::thread;
     use std::time::Instant;
     use windows_sys::core::w;
-    use windows_sys::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+    use windows_sys::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
     use windows_sys::Win32::Graphics::Gdi::*;
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::UI::Controls::{
-        DRAWITEMSTRUCT, EM_SETCUEBANNER, EM_SETLIMITTEXT, EM_SETSEL, ODS_DISABLED, ODS_FOCUS,
-        ODS_SELECTED,
+        SetWindowTheme, DRAWITEMSTRUCT, EM_GETFIRSTVISIBLELINE, EM_GETSEL, EM_LINESCROLL,
+        EM_SETLIMITTEXT, EM_SETSEL, ODS_DISABLED, ODS_FOCUS, ODS_SELECTED, WM_MOUSELEAVE,
     };
     use windows_sys::Win32::UI::HiDpi::*;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
+    use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
     use windows_sys::Win32::UI::WindowsAndMessaging::*;
+
+    // Keep the dependency set identical to the CLI's. DWM dark captions are an
+    // optional enhancement; an older Windows version can ignore this attribute.
+    #[link(name = "dwmapi")]
+    extern "system" {
+        fn DwmSetWindowAttribute(
+            hwnd: HWND,
+            attr: u32,
+            value: *const core::ffi::c_void,
+            size: u32,
+        ) -> i32;
+    }
+    #[link(name = "user32")]
+    extern "system" {
+        fn GetClipboardSequenceNumber() -> u32;
+    }
 
     const URL: usize = 101;
     const PREVIEW: usize = 102;
     const RUN: usize = 103;
     const LOG: usize = 104;
+    const COPY: usize = 105;
     const POLL: usize = 1;
-    const HELP: &str = "Paste a GitHub URL above and choose Run.\n\nFirst run: Windows may need WSL 2, Ubuntu and Podman.\nYou will be asked before setup starts.\n\nPreview inspects a GitHub snapshot without running code or starting WSL.";
+    const COPY_RESET: usize = 2;
     const SETUP_GUIDE: &str = "Complete the prompts in the separate setup window.\n\nIf Ubuntu asks you to create a Linux user, choose a username and password there. Passwords are not shown as you type.\n\nOnce the Ubuntu shell opens, type exit and press Enter to continue.\nIf you are asked to restart Windows, reopen this app and choose Run again.";
-    const INSTALL_WSL: &str = "Set up the local runner?\n\nWindows will install or enable WSL 2 and download a dedicated RunAnyRepo Ubuntu distribution. Ubuntu will install Podman, curl and rootless container support using apt. This needs internet access, disk space and may require administrator approval or a Windows restart.\n\nComplete any Linux account or sudo prompts in the separate terminal, not here. Once setup is ready, this project will run automatically.\n\nContinue?";
+    const INSTALL_WSL: &str = "Set up the local runner?\n\nWindows will install or enable WSL 2 and download a dedicated RunAnyRepo Ubuntu 26.04 distribution. Ubuntu will install Podman, curl and rootless container support using apt. This needs internet access, disk space and may require administrator approval or a Windows restart.\n\nComplete any Linux account or sudo prompts in the separate terminal, not here. Once setup is ready, this project will run automatically.\n\nContinue?";
     const INSTALL_TOOLS: &str = "Finish setting up the local runner?\n\nThis may finish Ubuntu account setup and use apt with sudo to install Podman, curl and rootless container support in the dedicated RunAnyRepo distribution. It needs internet access and disk space.\n\nEnter any Ubuntu password only in the separate terminal. Once setup is ready, this project will run automatically.\n\nContinue?";
 
     const fn rgb(hex: u32) -> u32 {
         ((hex & 255) << 16) | (hex & 0xff00) | (hex >> 16)
     }
-    const BG: u32 = rgb(0xf2f6f9);
-    const INK: u32 = rgb(0x152838);
-    const SUBTLE: u32 = rgb(0x506578);
-    const LINE: u32 = rgb(0xcbd8e1);
-    const WHITE: u32 = rgb(0xffffff);
-    const GREEN: u32 = rgb(0x006b58);
-    const CONSOLE: u32 = rgb(0x10232e);
-    const ERROR: u32 = rgb(0xa43422);
-
     fn wide(value: &str) -> Vec<u16> {
         value.encode_utf16().chain([0]).collect()
     }
@@ -184,24 +244,6 @@ mod native {
 
     fn scale(value: i32, dpi: i32) -> i32 {
         (value * dpi + 48) / 96
-    }
-
-    // SaveDC/RestoreDC surrounds each paint operation. All brushes and pens used
-    // here are stock objects; the window owns only its four fonts.
-    unsafe fn panel(dc: HDC, bounds: RECT, fill: u32, line: u32, radius: i32) {
-        SelectObject(dc, GetStockObject(DC_BRUSH));
-        SelectObject(dc, GetStockObject(DC_PEN));
-        SetDCBrushColor(dc, fill);
-        SetDCPenColor(dc, line);
-        RoundRect(
-            dc,
-            bounds.left,
-            bounds.top,
-            bounds.right,
-            bounds.bottom,
-            radius,
-            radius,
-        );
     }
 
     unsafe fn label(dc: HDC, mut bounds: RECT, value: &str, font: HFONT, color: u32, align: u32) {
@@ -254,6 +296,11 @@ mod native {
         preview: HWND,
         run: HWND,
         log: HWND,
+        copy: HWND,
+        output: Cell<bool>,
+        copied: Cell<bool>,
+        brand: HFONT,
+        detail: HFONT,
         dpi: i32,
         title: HFONT,
         normal: HFONT,
@@ -273,7 +320,14 @@ mod native {
     impl Drop for Ui {
         fn drop(&mut self) {
             // SAFETY: Drop occurs on the creating thread, after DestroyWindow.
-            for object in [self.title, self.normal, self.bold, self.mono] {
+            for object in [
+                self.title,
+                self.brand,
+                self.normal,
+                self.bold,
+                self.mono,
+                self.detail,
+            ] {
                 if !object.is_null() {
                     unsafe {
                         DeleteObject(object);
@@ -313,10 +367,15 @@ mod native {
                     w!(""),
                     WS_VSCROLL | (ES_READONLY | ES_MULTILINE | ES_AUTOVSCROLL) as u32,
                 ),
+                copy: control(w!("BUTTON"), COPY, w!("Copy"), BS_OWNERDRAW as u32),
+                output: Cell::new(false),
+                copied: Cell::new(false),
                 dpi,
-                title: font(scale(27, dpi), FW_BOLD, w!("Segoe UI")),
-                normal: font(scale(15, dpi), FW_NORMAL, w!("Segoe UI")),
+                brand: font(scale(19, dpi), FW_SEMIBOLD, w!("Segoe UI")),
+                title: font(scale(32, dpi), FW_SEMIBOLD, w!("Segoe UI")),
+                normal: font(scale(16, dpi), FW_NORMAL, w!("Segoe UI")),
                 bold: font(scale(15, dpi), FW_SEMIBOLD, w!("Segoe UI")),
+                detail: font(scale(13, dpi), FW_NORMAL, w!("Segoe UI")),
                 mono: font(scale(15, dpi), FW_NORMAL, w!("Consolas")),
                 status: Cell::new(("Ready", SUBTLE)),
                 active: Cell::new(None),
@@ -336,6 +395,9 @@ mod native {
                 self.preview,
                 self.run,
                 self.log,
+                self.copy,
+                self.brand,
+                self.detail,
                 self.title,
                 self.normal,
                 self.bold,
@@ -351,191 +413,228 @@ mod native {
                 (self.preview, self.bold),
                 (self.run, self.bold),
                 (self.log, self.mono),
+                (self.copy, self.detail),
             ] {
                 SendMessageW(handle, WM_SETFONT, f as usize, 0);
             }
-            SendMessageW(
-                self.url,
-                EM_SETCUEBANNER,
-                1,
-                w!("https://github.com/owner/repo") as isize,
-            );
+            for handle in [self.url, self.preview, self.run, self.copy] {
+                if SetWindowSubclass(handle, Some(control_proc), 1, self as *const Ui as usize) == 0
+                {
+                    return false;
+                }
+            }
             SendMessageW(self.url, EM_SETLIMITTEXT, 2048, 0);
             SendMessageW(self.log, EM_SETLIMITTEXT, 256 * 1024, 0);
-            self.show_log(HELP);
+            SetWindowTheme(self.log, w!("DarkMode_Explorer"), null());
+            ShowWindow(self.log, SW_HIDE);
+            ShowWindow(self.copy, SW_HIDE);
             self.layout();
             true
         }
 
-        unsafe fn layout(&self) {
+        // Keep a bounded drawing surface even on an ultrawide or spanning
+        // desktop. Native child controls share exactly the same scale/offset.
+        unsafe fn scene(&self) -> (Layout, i32, i32) {
             let mut r = RECT::default();
             GetClientRect(self.window, &mut r);
-            let px = |n| scale(n, self.dpi);
-            let width = r.right;
-            let preview_x = width - px(270);
-            MoveWindow(
-                self.url,
-                px(58),
-                px(151),
-                (preview_x - px(80)).max(1),
-                px(23),
-                1,
-            );
-            MoveWindow(self.preview, preview_x, px(141), px(110), px(42), 1);
-            MoveWindow(self.run, width - px(148), px(141), px(100), px(42), 1);
-            MoveWindow(
-                self.log,
-                px(46),
-                px(290),
-                (width - px(92)).max(1),
-                (r.bottom - px(336)).max(1),
-                1,
-            );
+            let logical = |n: i32| (n * 96 + self.dpi - 1) / self.dpi;
+            let width = logical(r.right.min(5120)).max(520);
+            let height = logical(r.bottom.min(4096)).max(368);
+            let x = ((r.right - scale(width, self.dpi)) / 2).max(0);
+            let y = ((r.bottom - scale(height, self.dpi)) / 2).max(0);
+            (Layout::new(width, height, self.output.get()), x, y)
+        }
+
+        unsafe fn layout(&self) {
+            let (l, x, y) = self.scene();
+            for (handle, area) in [
+                (self.url, l.edit),
+                (self.preview, l.preview),
+                (self.run, l.run),
+                (self.log, l.log),
+                (self.copy, l.copy),
+            ] {
+                let a = area.scaled(self.dpi);
+                MoveWindow(handle, a.x + x, a.y + y, a.w, a.h, 1);
+            }
             InvalidateRect(self.window, null(), 0);
         }
 
-        unsafe fn paint(&self, dc: HDC) {
-            let saved = SaveDC(dc);
-            let mut r = RECT::default();
-            GetClientRect(self.window, &mut r);
-            let px = |n| scale(n, self.dpi);
-            let right = r.right - px(28);
-            SetDCBrushColor(dc, BG);
-            FillRect(dc, &r, GetStockObject(DC_BRUSH));
-            panel(
-                dc,
-                rect(px(28), px(24), px(78), px(74)),
-                GREEN,
-                GREEN,
-                px(18),
+        // A single blit presents artwork + GDI text together. DIB pixels are
+        // top-down BGRX. The window caption and native controls stay accessible.
+        unsafe fn draw(&self, dc: HDC, frame: Frame, x: i32, y: i32) -> bool {
+            let (width, height) = (frame.width, frame.height);
+            let info = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: width,
+                    biHeight: -height,
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let buffer = CreateCompatibleDC(dc);
+            let bitmap = CreateCompatibleBitmap(dc, width, height);
+            if buffer.is_null() || bitmap.is_null() {
+                if !bitmap.is_null() {
+                    DeleteObject(bitmap);
+                }
+                if !buffer.is_null() {
+                    DeleteDC(buffer);
+                }
+                return false;
+            }
+            let original = SelectObject(buffer, bitmap);
+            let rows = SetDIBitsToDevice(
+                buffer,
+                0,
+                0,
+                width as u32,
+                height as u32,
+                0,
+                0,
+                0,
+                height as u32,
+                frame.pixels.as_ptr().cast(),
+                &info,
+                DIB_RGB_COLORS,
             );
-            label(
-                dc,
-                rect(px(28), px(22), px(78), px(72)),
-                ">_",
-                self.title,
-                WHITE,
-                DT_CENTER,
-            );
-            label(
-                dc,
-                rect(px(94), px(17), right, px(53)),
-                "Run Any Repo",
-                self.title,
-                INK,
-                DT_LEFT,
-            );
-            label(
-                dc,
-                rect(px(95), px(53), right, px(77)),
-                "Run a public GitHub project in a local, offline container.",
-                self.normal,
-                SUBTLE,
-                DT_LEFT,
-            );
-            panel(
-                dc,
-                rect(px(28), px(96), right, px(226)),
-                WHITE,
-                LINE,
-                px(18),
-            );
-            label(
-                dc,
-                rect(px(48), px(107), right, px(135)),
-                "GitHub repository",
-                self.bold,
-                INK,
-                DT_LEFT,
-            );
-            let edge = if GetFocus() == self.url { GREEN } else { LINE };
-            panel(
-                dc,
-                rect(px(48), px(141), r.right - px(282), px(183)),
-                WHITE,
-                edge,
-                px(12),
-            );
-            label(
-                dc,
-                rect(px(48), px(188), right - px(20), px(216)),
-                "Run may fetch runtime images and pinned Python packages from PyPI.",
-                self.normal,
-                SUBTLE,
-                DT_LEFT,
-            );
-            label(
-                dc,
-                rect(px(29), px(236), px(151), px(268)),
-                "Output",
-                self.bold,
-                INK,
-                DT_LEFT,
-            );
+            for line in frame.labels {
+                let a = line.area.scaled(self.dpi);
+                let font = match line.font {
+                    Font::Brand => self.brand,
+                    Font::Headline => self.title,
+                    Font::Body => self.normal,
+                    Font::Button => self.bold,
+                    Font::Detail => self.detail,
+                };
+                label(
+                    buffer,
+                    rect(a.x, a.y, a.x + a.w, a.y + a.h),
+                    &line.text,
+                    font,
+                    rgb(line.color),
+                    if line.centered { DT_CENTER } else { DT_LEFT },
+                );
+            }
+            let ok = rows != 0 && BitBlt(dc, x, y, width, height, buffer, 0, 0, SRCCOPY) != 0;
+            SelectObject(buffer, original);
+            DeleteObject(bitmap);
+            DeleteDC(buffer);
+            ok
+        }
+
+        unsafe fn paint(&self, dc: HDC) -> bool {
+            let (l, x, y) = self.scene();
+            if x > 0 || y > 0 {
+                let mut bounds = RECT::default();
+                GetClientRect(self.window, &mut bounds);
+                SetDCBrushColor(dc, rgb(studio::BG));
+                FillRect(dc, &bounds, GetStockObject(DC_BRUSH));
+            }
             let (status, color) = self.status.get();
             let caption = match self.active.get() {
                 Some(start) => format!("{status}  ·  {} s", start.elapsed().as_secs()),
                 None => status.to_owned(),
             };
-            label(
-                dc,
-                rect(px(155), px(236), right, px(268)),
-                &caption,
-                self.bold,
+            let view = View {
+                focused: GetFocus() == self.url,
+                busy: self.active.get().is_some(),
+                output: self.output.get(),
+                status: &caption,
                 color,
-                DT_RIGHT,
-            );
-            panel(
-                dc,
-                rect(px(28), px(272), right, r.bottom - px(28)),
-                CONSOLE,
-                CONSOLE,
-                px(18),
-            );
-            RestoreDC(dc, saved);
+            };
+            self.draw(dc, Frame::window(l, self.dpi, view), x, y)
         }
 
         unsafe fn button(&self, item: &DRAWITEMSTRUCT) {
-            let dc = item.hDC;
-            let saved = SaveDC(dc);
-            let run = item.CtlID as usize == RUN;
-            let down = item.itemState & ODS_SELECTED != 0;
-            let disabled = item.itemState & ODS_DISABLED != 0;
-            let (fill, border, fg) = if disabled {
-                (rgb(0xe6edf0), rgb(0xe6edf0), SUBTLE)
-            } else if run {
-                let c = if down { rgb(0x004f41) } else { GREEN };
-                (c, c, WHITE)
-            } else {
-                (if down { rgb(0xdbe7ed) } else { BG }, LINE, INK)
+            let kind = match item.CtlID as usize {
+                RUN => Button::Run,
+                COPY if self.copied.get() => Button::Copied,
+                COPY => Button::Copy,
+                _ => Button::Preview,
             };
-            let mut area = item.rcItem;
-            SetDCBrushColor(dc, WHITE);
-            FillRect(dc, &area, GetStockObject(DC_BRUSH));
-            panel(dc, area, fill, border, scale(12, self.dpi));
-            label(
-                dc,
-                area,
-                if run { "Run" } else { "Preview" },
-                self.bold,
-                fg,
-                DT_CENTER,
-            );
-            if item.itemState & ODS_FOCUS != 0 {
-                InflateRect(&mut area, -4, -4);
-                DrawFocusRect(dc, &area);
-            }
-            RestoreDC(dc, saved);
+            let mut p = POINT::default();
+            let mut bounds = RECT::default();
+            let hover = GetCursorPos(&mut p) != 0
+                && GetWindowRect(item.hwndItem, &mut bounds) != 0
+                && PtInRect(&bounds, p) != 0;
+            let state = ButtonState {
+                hover,
+                pressed: item.itemState & ODS_SELECTED != 0,
+                focus: item.itemState & ODS_FOCUS != 0,
+                disabled: item.itemState & ODS_DISABLED != 0,
+            };
+            let r = item.rcItem;
+            let frame = Frame::button(kind, r.right - r.left, r.bottom - r.top, self.dpi, state);
+            self.draw(item.hDC, frame, r.left, r.top);
         }
 
-        unsafe fn show_log(&self, value: &str) {
-            SetWindowTextW(self.log, wide(&log_text(value)).as_ptr());
-            SendMessageW(self.log, EM_SETSEL, 0, 0);
+        unsafe fn copy_result(&self) {
+            if self.smoke || !self.output.get() || self.active.get().is_some() {
+                return;
+            }
+            // Preserve both the selection and scroll position after copying.
+            let mut first = 0u32;
+            let mut last = 0u32;
+            SendMessageW(
+                self.log,
+                EM_GETSEL,
+                &mut first as *mut u32 as usize,
+                &mut last as *mut u32 as isize,
+            );
+            let row = SendMessageW(self.log, EM_GETFIRSTVISIBLELINE, 0, 0);
+            let before = GetClipboardSequenceNumber();
+            SendMessageW(self.log, EM_SETSEL, 0, -1);
+            SendMessageW(self.log, WM_COPY, 0, 0);
+            SendMessageW(self.log, EM_SETSEL, first as usize, last as isize);
+            let now = SendMessageW(self.log, EM_GETFIRSTVISIBLELINE, 0, 0);
+            SendMessageW(self.log, EM_LINESCROLL, 0, row - now);
+            if GetClipboardSequenceNumber() != before
+                && SetTimer(self.window, COPY_RESET, 1600, None) != 0
+            {
+                self.copied.set(true);
+                InvalidateRect(self.copy, null(), 0);
+            }
+        }
+
+        unsafe fn clear_copy(&self) {
+            KillTimer(self.window, COPY_RESET);
+            if self.copied.replace(false) {
+                InvalidateRect(self.copy, null(), 0);
+            }
+        }
+
+        unsafe fn reset_output(&self) {
+            if self.active.get().is_none() && self.output.replace(false) {
+                self.clear_copy();
+                ShowWindow(self.copy, SW_HIDE);
+                ShowWindow(self.log, SW_HIDE);
+                SetWindowTextW(self.log, w!(""));
+                self.layout();
+            }
         }
 
         unsafe fn display(&self, status: &'static str, color: u32, body: &str) {
             self.status.set((status, color));
-            self.show_log(body);
+            self.clear_copy();
+            SetWindowTextW(self.log, wide(&log_text(body)).as_ptr());
+            SendMessageW(self.log, EM_SETSEL, 0, 0);
+            if !self.output.replace(true) {
+                self.layout();
+                ShowWindow(self.log, SW_SHOW);
+            }
+            ShowWindow(
+                self.copy,
+                if self.active.get().is_some() {
+                    SW_HIDE
+                } else {
+                    SW_SHOW
+                },
+            );
             InvalidateRect(self.window, null(), 0);
         }
 
@@ -652,17 +751,23 @@ mod native {
             match result {
                 Outcome::Done(output) => {
                     let status = if self.is_preview.get() {
-                        "Plan ready · no code run"
+                        "Plan ready · No code run"
                     } else {
                         "Completed"
                     };
+                    let plan = if self.is_preview.get() {
+                        describe_plan(&output)
+                    } else {
+                        None
+                    };
+                    let output = plan.as_deref().unwrap_or(&output);
                     self.display(
                         status,
                         GREEN,
                         if output.is_empty() {
                             "No output."
                         } else {
-                            &output
+                            output
                         },
                     );
                 }
@@ -701,29 +806,104 @@ mod native {
             // No worker, shell, modal prompt, network access, or WSL invocation.
             let sample = "https://github.com/example/project";
             SetWindowTextW(self.url, wide(sample).as_ptr());
-            self.show_log("Desktop ready.\nPreview does not install WSL.");
-            self.enable(false);
-            let disabled = IsWindowEnabled(self.run) == 0;
-            self.enable(true);
             let dc = GetDC(self.window);
             if dc.is_null() {
                 return false;
             }
-            self.paint(dc);
+            let painted_idle = self.paint(dc);
+            self.display(
+                "Plan ready",
+                GREEN,
+                "Desktop ready.\nPreview does not install WSL.",
+            );
+            self.enable(false);
+            let disabled = IsWindowEnabled(self.run) == 0;
+            self.enable(true);
+            let painted_result = self.paint(dc);
             ReleaseDC(self.window, dc);
-            disabled
+            let controls_ok = painted_idle
+                && painted_result
+                && disabled
                 && IsWindowEnabled(self.run) != 0
                 && text(self.url) == sample
                 && text(self.log).contains("Desktop ready.")
                 && text(self.run) == "Run"
                 && text(self.preview) == "Preview"
-                && [self.url, self.preview, self.run, self.log]
+                && text(self.copy) == "Copy"
+                && self.output.get()
+                && [self.url, self.preview, self.run, self.log, self.copy]
                     .iter()
                     .all(|h| {
                         let mut r = RECT::default();
                         GetClientRect(*h, &mut r) != 0 && r.right > 0 && r.bottom > 0
-                    })
+                    });
+            SetWindowTextW(self.url, w!(""));
+            controls_ok && !self.output.get() && text(self.log).is_empty()
         }
+    }
+
+    // SAFETY: child windows are destroyed synchronously before the boxed Ui.
+    // Leave all native editing, keyboard, accessibility and IME behavior intact.
+    unsafe extern "system" fn control_proc(
+        hwnd: HWND,
+        msg: u32,
+        wp: WPARAM,
+        lp: LPARAM,
+        id: usize,
+        data: usize,
+    ) -> LRESULT {
+        let ui = &*(data as *const Ui);
+        match msg {
+            WM_NCDESTROY => {
+                RemoveWindowSubclass(hwnd, Some(control_proc), id);
+            }
+            WM_PAINT if hwnd == ui.url => {
+                let result = DefSubclassProc(hwnd, msg, wp, lp);
+                if GetWindowTextLengthW(hwnd) == 0 {
+                    let dc = GetDC(hwnd);
+                    if !dc.is_null() {
+                        let saved = SaveDC(dc);
+                        let mut bounds = RECT::default();
+                        GetClientRect(hwnd, &mut bounds);
+                        bounds.left += scale(2, ui.dpi);
+                        label(
+                            dc,
+                            bounds,
+                            if bounds.right < scale(250, ui.dpi) {
+                                "GitHub URL"
+                            } else {
+                                "https://github.com/owner/repo"
+                            },
+                            ui.normal,
+                            rgb(studio::HINT),
+                            DT_LEFT,
+                        );
+                        RestoreDC(dc, saved);
+                        ReleaseDC(hwnd, dc);
+                    }
+                }
+                return result;
+            }
+            WM_MOUSEMOVE if hwnd != ui.url => {
+                let mut track = TRACKMOUSEEVENT {
+                    cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                    dwFlags: TME_LEAVE,
+                    hwndTrack: hwnd,
+                    dwHoverTime: 0,
+                };
+                TrackMouseEvent(&mut track);
+                InvalidateRect(hwnd, null(), 0);
+            }
+            WM_MOUSELEAVE => {
+                InvalidateRect(hwnd, null(), 0);
+            }
+            WM_SETCURSOR if hwnd != ui.url && IsWindowEnabled(hwnd) != 0 => {
+                SetCursor(LoadCursorW(null_mut(), IDC_HAND));
+                return 1;
+            }
+            _ => {}
+        }
+        DefSubclassProc(hwnd, msg, wp, lp)
     }
 
     // SAFETY: GWLP_USERDATA points to a stable, boxed Ui on this thread for
@@ -744,6 +924,11 @@ mod native {
                         || (id == RUN && lp as HWND == ui.run))
                 {
                     ui.start(id == PREVIEW);
+                } else if action == BN_CLICKED && id == COPY && lp as HWND == ui.copy {
+                    ui.copy_result();
+                } else if id == URL && action == EN_CHANGE {
+                    ui.reset_output();
+                    InvalidateRect(ui.url, null(), 1);
                 } else if id == URL && matches!(action, EN_SETFOCUS | EN_KILLFOCUS) {
                     InvalidateRect(hwnd, null(), 0);
                 }
@@ -751,21 +936,21 @@ mod native {
             WM_CTLCOLOREDIT | WM_CTLCOLORSTATIC => {
                 let dc = wp as HDC;
                 let log = lp as HWND == ui.log;
-                let bg = if log { CONSOLE } else { WHITE };
-                SetTextColor(dc, if log { rgb(0xe0f1f3) } else { INK });
+                let bg = rgb(if log { studio::PANEL } else { studio::FIELD });
+                SetTextColor(dc, rgb(studio::TEXT));
                 SetBkColor(dc, bg);
                 SetDCBrushColor(dc, bg);
                 return GetStockObject(DC_BRUSH) as LRESULT;
             }
-            WM_DRAWITEM if matches!(wp, PREVIEW | RUN) && lp != 0 => {
+            WM_DRAWITEM if matches!(wp, PREVIEW | RUN | COPY) && lp != 0 => {
                 ui.button(&*(lp as *const DRAWITEMSTRUCT));
                 return 1;
             }
             WM_SIZE if wp != SIZE_MINIMIZED as usize => ui.layout(),
             WM_GETMINMAXINFO if lp != 0 => {
                 let limits = &mut *(lp as *mut MINMAXINFO);
-                limits.ptMinTrackSize.x = scale(660, ui.dpi);
-                limits.ptMinTrackSize.y = scale(490, ui.dpi);
+                limits.ptMinTrackSize.x = scale(576, ui.dpi);
+                limits.ptMinTrackSize.y = scale(426, ui.dpi);
             }
             WM_PAINT => {
                 let mut ps = PAINTSTRUCT::default();
@@ -776,6 +961,7 @@ mod native {
                 EndPaint(hwnd, &ps);
             }
             WM_ERASEBKGND => return 1,
+            WM_TIMER if wp == COPY_RESET => ui.clear_copy(),
             WM_TIMER if wp == POLL && !ui.prompting.get() => ui.poll(),
             WM_CLOSE => ui.close(),
             WM_DESTROY => {
@@ -822,8 +1008,8 @@ mod native {
                 GetSystemMetrics(SM_CYSCREEN),
             );
         }
-        let width = scale(880, dpi).min(work.right - work.left);
-        let height = scale(640, dpi).min(work.bottom - work.top);
+        let width = scale(896, dpi).min(work.right - work.left);
+        let height = scale(622, dpi).min(work.bottom - work.top);
         let window = CreateWindowExW(
             0,
             class_name,
@@ -841,6 +1027,14 @@ mod native {
         if window.is_null() {
             return Err("Could not create the desktop window.");
         }
+        const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20;
+        let dark = 1i32;
+        DwmSetWindowAttribute(
+            window,
+            DWMWA_USE_IMMERSIVE_DARK_MODE,
+            (&dark as *const i32).cast(),
+            size_of::<i32>() as u32,
+        );
         let app = Ui::new(window, instance, dpi, smoke);
         SetWindowLongPtrW(window, GWLP_USERDATA, (&*app as *const Ui) as isize);
         if GetWindowLongPtrW(window, GWLP_USERDATA) == 0 || !app.init() {
@@ -871,6 +1065,10 @@ mod native {
             if msg.message == WM_KEYDOWN {
                 let focused = GetFocus();
                 let key = msg.wParam as u16;
+                if key == VK_RETURN && focused == app.copy {
+                    app.copy_result();
+                    continue;
+                }
                 if key == VK_RETURN && [app.url, app.preview, app.run].contains(&focused) {
                     app.start(focused == app.preview);
                     continue;
@@ -927,13 +1125,14 @@ mod tests {
     #[test]
     fn accepts_only_plain_public_repository_urls() {
         assert_eq!(github_url(URL).unwrap(), URL);
-        assert!(github_url(" https://github.com/Team-1/a.repo.git/ ").is_ok());
+        assert!(github_url(" https://github.com/Team-1/a_repo.git/ ").is_ok());
         for invalid in [
             "",
             "C:\\projects",
             "http://github.com/example/project",
             "https://github.com/",
             "https://github.com/x/p/tree/main",
+            "https://github.com/invalid_owner/project",
             "https://github.com/example/project?extra",
             "https://github.com/example/project#branch",
             "https://github.com/../demo",
@@ -961,6 +1160,31 @@ mod tests {
             },
         );
         assert_eq!(result, Outcome::Done("plan".into()));
+    }
+
+    #[test]
+    fn ready_run_skips_setup_and_reports_process_errors() {
+        let mut steps = Vec::new();
+        let result = workflow(
+            URL,
+            false,
+            |stage| {
+                steps.push(stage);
+                true
+            },
+            || ReadyState::Ready,
+            |_| panic!("already ready"),
+            |url, preview| {
+                assert_eq!(url, URL);
+                assert!(!preview);
+                Err("Project exited with code 3.".into())
+            },
+        );
+        assert_eq!(steps, [Stage::Checking, Stage::Running]);
+        assert_eq!(
+            result,
+            Outcome::Failed("Project exited with code 3.".into())
+        );
     }
 
     #[test]
@@ -1063,6 +1287,27 @@ mod tests {
             |_, _| panic!("not ready"),
         );
         assert_eq!(failed, Outcome::Failed("restart Windows".into()));
+    }
+
+    #[test]
+    fn preview_summarizes_only_a_recognized_non_executing_plan() {
+        let mut plan = serde_json::json!({
+            "runtime":"python", "image":"docker.io/library/python:3.12-slim",
+            "argv":["python", "hello world.py"], "reason":"Detected an entry point.",
+            "execution":false, "network":"off", "timeout_seconds":30
+        });
+        let summary = describe_plan(&plan.to_string()).unwrap();
+        assert!(summary.contains("Runtime     Python"));
+        assert!(summary.contains("Command     python \"hello world.py\""));
+        assert!(summary.contains("Network     Disabled"));
+        assert!(summary.contains("Time limit  30 seconds"));
+        assert!(summary.ends_with("Detected an entry point."));
+        plan["execution"] = true.into();
+        assert!(describe_plan(&plan.to_string()).is_none());
+        plan["execution"] = false.into();
+        plan["network"] = "on".into();
+        assert!(describe_plan(&plan.to_string()).is_none());
+        assert!(describe_plan("Any diagnostic outside JSON").is_none());
     }
 
     #[test]

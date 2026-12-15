@@ -1,6 +1,6 @@
 [package]
 name = "run-any-repo"
-version = "1.1.0"
+version = "1.2.0"
 edition = "2021"
 default-run = "run-any-repo"
 rust-version = "1.85"
